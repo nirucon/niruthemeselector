@@ -418,7 +418,7 @@ impl App {
     /// The height of a label's box at `size`.
     fn line_h(&self, size: f32) -> i16 {
         let size = self.size(size);
-        (size.ascent + self.text.borrow().descent(size)).max(1) as i16
+        (size.ascent + self.text.borrow().descent(size).ceil().abs() as i32).max(1) as i16
     }
 
     fn width(&self, text: &str, size: f32) -> i16 {
@@ -794,13 +794,13 @@ impl Painter<'_> {
         let size = self.size(size);
         let mut t = self.text.borrow_mut();
         let w = t.width(text, size).max(1);
-        let h = (size.ascent + t.descent(size)).max(1);
+        let h = (size.ascent + t.descent(size).ceil().abs() as i32).max(1);
         let area = Rect::new(i32::from(x0), i32::from(y0), w, h);
         let mut cv = self.cv.borrow_mut();
         cv.fill(area, bg);
         let clip = cv.clip();
         cv.set_clip(area.intersect(&clip));
-        t.draw_exact(&mut cv, area.x, area.y, text, size, colour);
+        t.draw_subpixel(&mut cv, area.x, area.y, text, size, colour);
         cv.set_clip(clip);
         Ok(())
     }
