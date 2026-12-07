@@ -7,6 +7,7 @@ license = "MIT"
 description = "Graphical NIRUX theme selector with representative previews"
 
 [dependencies]
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.4.0" }
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
 serde = { version = "1", features = ["derive"] }
