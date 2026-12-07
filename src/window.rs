@@ -804,7 +804,7 @@ impl Painter<'_> {
         t.draw_subpixel(
             &mut cv,
             area.x as f32,
-            area.y + size.ascent,
+            (area.y + size.ascent) as f32,
             text,
             size,
             colour,
