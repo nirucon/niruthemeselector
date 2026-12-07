@@ -21,9 +21,9 @@ The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
   arrows, PgUp/PgDn, Home/End, `Enter`, keypad `Enter`, `Space`,
   Backspace, `Ctrl+Z`, `Alt+A`, `Alt+I`, `Alt+H`, `Alt+D`, `Alt+V`,
   `Alt+R`, `Alt+S`, `Ctrl+Q`, `Alt+Q`, and in the import form `Ctrl+V`,
-  `Shift+Insert`, `Ctrl+B`, `Ctrl+R`. Shift held with a key that has no
-  Shift binding (for example `Shift+Left`, `Alt+Shift+A`) no longer does
-  what the bare key does; those never were keys of their own.
+  `Shift+Insert`, `Ctrl+B`, `Ctrl+R`. A key with modifiers the table does
+  not list does what it did in 0.4.0 (for example `Shift+Left`,
+  `Alt+Shift+A`, `Ctrl+Shift+Q`, `Ctrl+Shift+Z`, `Shift+Esc`).
 - HiDPI: the window lays out in logical pixels and draws them, the
   thumbnails included, at the suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
   `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its size
