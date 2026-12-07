@@ -1272,10 +1272,7 @@ impl State {
         if self.help.key(&ev) {
             return Command::Redraw;
         }
-        let act = self
-            .keymap
-            .lookup(&ev)
-            .or_else(|| legacy_key(&key));
+        let act = self.keymap.lookup(&ev).or_else(|| legacy_key(&key));
         let grid_focus = matches!(self.focus, None | Some(Hit::Card(_)));
         // Letters type into the filter (the grid) and the import fields, so
         // `?` and `/` do there; F1 and Ctrl+F always work.
@@ -1594,13 +1591,25 @@ pub mod tests {
         let q = u32::from(b'q');
         assert_eq!(legacy_key(&k(q, true, true, false)), Some(K::Quit));
         assert_eq!(legacy_key(&k(q, false, true, true)), Some(K::Quit));
-        assert_eq!(legacy_key(&k(u32::from(b'a'), true, false, true)), Some(K::Apply));
-        assert_eq!(legacy_key(&k(u32::from(b'z'), true, true, false)), Some(K::Undo));
-        assert_eq!(legacy_key(&k(u32::from(b'v'), true, true, false)), Some(K::Paste));
+        assert_eq!(
+            legacy_key(&k(u32::from(b'a'), true, false, true)),
+            Some(K::Apply)
+        );
+        assert_eq!(
+            legacy_key(&k(u32::from(b'z'), true, true, false)),
+            Some(K::Undo)
+        );
+        assert_eq!(
+            legacy_key(&k(u32::from(b'v'), true, true, false)),
+            Some(K::Paste)
+        );
         assert_eq!(legacy_key(&k(K_ESCAPE, true, false, false)), Some(K::Close));
         assert_eq!(legacy_key(&k(K_LEFT, true, false, false)), Some(K::Move));
         assert_eq!(legacy_key(&k(K_RETURN, true, false, false)), Some(K::Enter));
-        assert_eq!(legacy_key(&k(K_PAGE_DOWN, true, false, false)), Some(K::Page));
+        assert_eq!(
+            legacy_key(&k(K_PAGE_DOWN, true, false, false)),
+            Some(K::Page)
+        );
         // Ctrl or Alt with a key 0.4 did not bind did nothing then either.
         assert_eq!(legacy_key(&k(K_LEFT, false, true, false)), None);
         assert_eq!(legacy_key(&k(u32::from(b'x'), false, false, true)), None);
