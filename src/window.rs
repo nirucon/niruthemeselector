@@ -24,6 +24,7 @@ use crate::{
 };
 use nirukit::{
     canvas::{Canvas, Rect},
+    look,
     shell::{self, Frame, KeyEv, Mouse, Redraw},
     text::{Size, Text},
     x::{Kind, X},
@@ -69,6 +70,11 @@ pub struct App {
     text: RefCell<Text>,
     /// NIRUWM's font size over the 15 points the layout was made for.
     scale: f32,
+    /// The suite's HiDPI factor (1 normally): the layout is in logical
+    /// pixels (`w`, `h`), painted this many times larger.
+    hidpi: f32,
+    /// The window's size in its own pixels (`w`, `h` times `hidpi`).
+    phys: (i32, i32),
     keys: Keys,
     atoms: Atoms,
     watcher: Watcher,
@@ -158,6 +164,8 @@ impl Ui {
             palette: state.palette,
             text: RefCell::new(text),
             scale,
+            hidpi: 1.0,
+            phys: (i32::from(WIDTH), i32::from(HEIGHT)),
             keys: Keys::default(),
             atoms: Atoms::default(),
             watcher,
@@ -212,7 +220,15 @@ impl App {
             &[atom("_NET_WM_WINDOW_TYPE_DIALOG")?],
         )
         .map_err(err)?;
-        let hints = normal_hints(WIDTH, HEIGHT, layout::COMPACT_W, layout::COMPACT_H);
+        // HiDPI: the sizes times the suite's scale (the shell found it
+        // before this); at 1 nothing changes.
+        let px = |v: u16| look::px(i32::from(v)).clamp(1, i32::from(u16::MAX)) as u16;
+        let hints = normal_hints(
+            px(WIDTH),
+            px(HEIGHT),
+            px(layout::COMPACT_W),
+            px(layout::COMPACT_H),
+        );
         x.c.change_property32(
             PropMode::REPLACE,
             x.win,
@@ -226,6 +242,17 @@ impl App {
             &ChangeWindowAttributesAux::new().background_pixel(self.palette.background),
         )
         .map_err(err)?;
+        if look::scale() != 1.0 {
+            // The window opens at its size times the scale (before it is
+            // mapped, so the window manager sees that size).
+            x.c.configure_window(
+                x.win,
+                &ConfigureWindowAux::new()
+                    .width(u32::from(px(WIDTH)))
+                    .height(u32::from(px(HEIGHT))),
+            )
+            .map_err(err)?;
+        }
         Ok(())
     }
 
@@ -274,7 +301,10 @@ impl App {
         }
         if self.paste_until.is_some_and(|until| now >= until) {
             self.paste_until = None;
-            state.set_message("The clipboard did not answer within 1 s.", true);
+            state.set_message(
+                look::could_not("paste", "the clipboard did not answer within 1 s"),
+                true,
+            );
             dirty = true;
         }
         dirty
@@ -300,12 +330,26 @@ impl shell::App for Ui {
             cv: RefCell::new(&mut *f.cv),
         };
         let _ = painter.paint(&self.state);
+        // The help overlay last, over everything.
+        let area = Rect::new(0, 0, self.app.phys.0, self.app.phys.1);
+        self.state
+            .help
+            .paint(f, area, "NIRU Theme Selector keys", &self.state.keymap);
     }
 
     /// Every redraw is whole.
     fn dirty(&mut self, _out: &mut Vec<Rect>) {}
 
     fn resize(&mut self, w: i32, h: i32) {
+        // The shell calls this again when the HiDPI scale changes.
+        self.app.phys = (w, h);
+        self.app.hidpi = look::scale();
+        let (w, h) = if self.app.hidpi == 1.0 {
+            (w, h)
+        } else {
+            let s = self.app.hidpi;
+            ((w as f32 / s).round() as i32, (h as f32 / s).round() as i32)
+        };
         // Paint for the real size: a tiling window manager may give less
         // than the size hints ask for.
         let w = w.clamp(1, i32::from(u16::MAX)) as u16;
@@ -383,6 +427,46 @@ impl shell::App for Ui {
         ) {
             return None;
         }
+        // The help overlay takes the pointer while it is open (in the
+        // window's pixels, as it is drawn).
+        if self.state.help.open {
+            if let Event::ButtonPress(e) = ev {
+                self.state.help.mouse(Mouse::Press {
+                    x: i32::from(e.event_x),
+                    y: i32::from(e.event_y),
+                    button: e.detail,
+                });
+                return Some(Redraw::Full);
+            }
+            if matches!(ev, Event::ButtonRelease(_)) {
+                return Some(Redraw::None);
+            }
+        }
+        // The pointer in logical pixels, as the layout is (HiDPI).
+        let s = self.app.hidpi;
+        let scaled_ev;
+        let ev = match ev {
+            _ if s == 1.0 => ev,
+            Event::ButtonPress(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonPress(e);
+                &scaled_ev
+            }
+            Event::ButtonRelease(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonRelease(e);
+                &scaled_ev
+            }
+            Event::MotionNotify(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::MotionNotify(e);
+                &scaled_ev
+            }
+            _ => ev,
+        };
         let dirty = match handle_event(&mut self.app, &mut self.state, x, ev) {
             Ok((true, dirty)) => dirty,
             Ok((false, _)) => {
@@ -608,7 +692,6 @@ impl App {
                         None
                     }
                 }
-                Modal::Help => Some(Hit::Cancel),
             };
         }
         if let Some(rect) = self.undo_rect.get() {
@@ -771,12 +854,34 @@ fn kit_rect(r: Rectangle) -> Rect {
     )
 }
 
+/// A logical rectangle in the window's pixels at the HiDPI `scale`: both
+/// edges are rounded, so neighbours still meet. Unchanged at 1.
+fn scaled(r: Rect, scale: f32) -> Rect {
+    if scale == 1.0 {
+        return r;
+    }
+    let edge = |v: i32| (v as f32 * scale).round() as i32;
+    let (x, y) = (edge(r.x), edge(r.y));
+    Rect::new(x, y, edge(r.x + r.w) - x, edge(r.y + r.h) - y)
+}
+
+/// Window pixels back to logical ones (the pointer).
+fn unscaled(v: i16, scale: f32) -> i16 {
+    if scale == 1.0 {
+        v
+    } else {
+        (f32::from(v) / scale).round() as i16
+    }
+}
+
 impl Painter<'_> {
     fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
         if rect.width == 0 || rect.height == 0 {
             return Ok(());
         }
-        self.cv.borrow_mut().fill(kit_rect(rect), colour);
+        self.cv
+            .borrow_mut()
+            .fill(scaled(kit_rect(rect), self.hidpi), colour);
         Ok(())
     }
 
@@ -792,11 +897,17 @@ impl Painter<'_> {
         bg: u32,
         size: f32,
     ) -> Result<(), String> {
-        let size = self.size(size);
+        // HiDPI: the text at its size times the scale, at the scaled place.
+        let size = self.size(if self.hidpi == 1.0 {
+            size
+        } else {
+            size * self.hidpi
+        });
         let mut t = self.text.borrow_mut();
         let w = t.width(text, size).max(1);
         let h = (size.ascent + t.metrics(size.px).descent.ceil().abs() as i32).max(1);
-        let area = Rect::new(i32::from(x0), i32::from(y0), w, h);
+        let at = scaled(Rect::new(i32::from(x0), i32::from(y0), 0, 0), self.hidpi);
+        let area = Rect::new(at.x, at.y, w, h);
         let mut cv = self.cv.borrow_mut();
         cv.fill(area, bg);
         let clip = cv.clip();
@@ -825,6 +936,16 @@ impl Painter<'_> {
         if iw == 0 || ih == 0 || rect.width == 0 || rect.height == 0 {
             return Ok(());
         }
+        // HiDPI: the picture is scaled for the window's pixels.
+        let rect = {
+            let r = scaled(kit_rect(rect), self.hidpi);
+            Rectangle {
+                x: r.x as i16,
+                y: r.y as i16,
+                width: r.w.max(1) as u16,
+                height: r.h.max(1) as u16,
+            }
+        };
         let key = (path.to_path_buf(), rect.width, rect.height);
         if let Some((cached_stamp, data)) = self.scaled.borrow().get(&key) {
             if cached_stamp == stamp {
@@ -1812,23 +1933,6 @@ impl Painter<'_> {
                     state.hover == Some(Hit::Cancel),
                 )
             }
-            Modal::Help => {
-                self.label(m.x + 24, m.y + 18, APP_NAME, self.palette.foreground, 18.0)?;
-                for (i, line) in help_lines().into_iter().enumerate() {
-                    let y0 = m.y + 52 + i as i16 * 19;
-                    if y0 + 16 > m.y + m.height as i16 {
-                        break;
-                    }
-                    self.label(
-                        m.x + 24,
-                        y0,
-                        &self.fit(line, 11.0, m.width as i16 - 48),
-                        self.palette.muted,
-                        11.0,
-                    )?;
-                }
-                Ok(())
-            }
         }
     }
 
@@ -2337,35 +2441,13 @@ pub fn style_label(style: backend::WallpaperStyle) -> String {
     format!("Alt+S  Wallpaper: {}", style.label())
 }
 
-pub fn help_lines() -> Vec<&'static str> {
-    vec![
-        "Type                filter the grid by name or id; Esc clears, Esc again closes",
-        "Tab / Shift+Tab     move between cards, actions, filter chips and the wallpaper style",
-        "Arrows              choose a theme card (only the preview changes)",
-        "PageUp/PageDown     move a page; Home/End to the first or last theme",
-        "Enter               apply the selected theme, or press the focused control",
-        "Double-click        apply a card",
-        "Ctrl+Z or Undo      re-apply the theme that was active before (15 s)",
-        "Alt+A               apply the selected theme",
-        "Alt+I               import a theme TOML and an optional PNG wallpaper",
-        "Alt+H               hide/show the selected theme",
-        "Alt+D               remove a user theme",
-        "Alt+V               show the hidden themes (the Hidden chip)",
-        "Alt+R               reload the catalogue",
-        "Alt+S               wallpaper style: each theme's Art, or the NIRUX Signature photo",
-        "Ctrl+Q / Alt+Q      close the window",
-        "Import fields       Ctrl+V or Shift+Insert paste, Ctrl+B browse, Ctrl+R replace",
-        "The preview is representative; Apply uses the existing NIRUWM theme path.",
-    ]
-}
-
 fn refresh_now(app: &mut App, state: &mut State) {
     let l = layout(app.w, app.h);
     match backend::catalog() {
         Ok(catalog) => {
             state.apply_catalog(catalog, theme::load(), &l);
         }
-        Err(error) => state.set_message(error, true),
+        Err(error) => state.set_message(look::could_not("read the theme catalogue", &error), true),
     }
     app.watch(state);
 }
@@ -2500,10 +2582,6 @@ fn handle_event(
                             state.activate(Hit::Button(Button::Apply), &l, now)
                         }
                         Some(Hit::BrowseRow(index)) if double => state.browse_choose(Some(index)),
-                        Some(Hit::Cancel) if matches!(state.modal, Some(Modal::Help)) => {
-                            state.modal = None;
-                            Command::Redraw
-                        }
                         Some(hit) => state.activate(hit, &l, now),
                     };
                     if !run_command(app, state, x, command)? {
@@ -2575,8 +2653,9 @@ mod hint_tests {
             style_label(WallpaperStyle::Signature),
             "Alt+S  Wallpaper: Signature"
         );
-        assert!(help_lines().iter().any(|l| l.starts_with("Alt+S ")));
-        // The help still fits the smallest dialog.
-        assert!(52 + help_lines().len() as i32 * 19 <= 396);
+        assert_eq!(
+            crate::keymap::table().keys_for(crate::keymap::K::Style),
+            "Alt+S"
+        );
     }
 }

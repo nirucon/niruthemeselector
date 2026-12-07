@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased (p5-kit2): 0.5.0
+
+The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
+`nirukit::look`); needs NIRUKIT 0.6.0.
+
+- `F1` (and `?` when the grid does not have the focus) opens the suite's
+  help overlay with every key, drawn from the same key table the window
+  dispatches from (`src/keymap.rs`), so the help and the keys cannot drift
+  apart. It replaces the hand-drawn help dialog and adds the keys of the
+  import form. `Esc`, `?`, `F1`, `q` or a click outside closes it (any key
+  used to close the old dialog; now the arrows and PgUp/PgDn scroll it in a
+  small window). Letters type into the filter, so `?` and `/` still type
+  there and in the import fields.
+- `Ctrl+F` (and `/` when a button, chip or the style switch has the focus)
+  goes back to the grid, where typing filters. `Ctrl+W` closes the window
+  like `Ctrl+Q` and `Alt+Q` (`Alt+Q` works as before; the help lists the
+  standard keys).
+- All earlier keys keep working: typing, `Esc`, `Tab`, `Shift+Tab`, the
+  arrows, PgUp/PgDn, Home/End, `Enter`, keypad `Enter`, `Space`,
+  Backspace, `Ctrl+Z`, `Alt+A`, `Alt+I`, `Alt+H`, `Alt+D`, `Alt+V`,
+  `Alt+R`, `Alt+S`, `Ctrl+Q`, `Alt+Q`, and in the import form `Ctrl+V`,
+  `Shift+Insert`, `Ctrl+B`, `Ctrl+R`. Shift held with a key that has no
+  Shift binding (for example `Shift+Left`, `Alt+Shift+A`) no longer does
+  what the bare key does; those never were keys of their own.
+- HiDPI: the window lays out in logical pixels and draws them, the
+  thumbnails included, at the suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
+  `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its size
+  times that scale. At scale 1 nothing changes: the golden images other
+  than help match 0.4.0.
+- Errors read "Could not apply Niru Nord: REASON" (import, remove, hide,
+  the wallpaper style and reading the catalogue likewise), and "Could not
+  paste: the clipboard did not answer within 1 s".
+
 ## 0.4.0
 
 Built on [NIRUKIT](https://github.com/nirucon/nirukit), the shared X11

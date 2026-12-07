@@ -3,6 +3,7 @@
 mod backend;
 mod import;
 mod keyboard;
+mod keymap;
 mod layout;
 mod state;
 mod theme;

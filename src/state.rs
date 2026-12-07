@@ -5,6 +5,7 @@
 //! clipboard, reload the catalogue, quit). Keeping this free of X makes the
 //! scroll, filter, undo and import rules testable as plain functions.
 
+use crate::keymap::{self, K};
 use crate::{
     backend::{Action, Catalog, ThemeEntry, WallpaperStyle},
     import::{self, PathStatus, Preview, Want},
@@ -310,7 +311,6 @@ pub enum Modal {
     Import(ImportForm),
     Browse(Box<Browse>),
     ConfirmRemove { id: String, name: String },
-    Help,
 }
 
 /// The action on the worker.
@@ -379,6 +379,21 @@ pub struct Key {
     pub alt: bool,
 }
 
+impl Key {
+    /// The key as the suite's key tables read it.
+    pub fn ev(&self) -> nirukit::shell::KeyEv {
+        nirukit::shell::KeyEv {
+            sym: self.sym,
+            ctrl: self.ctrl,
+            shift: self.shift,
+            alt: self.alt,
+            logo: false,
+            base: self.base,
+            ch: crate::keyboard::text_char(self.sym),
+        }
+    }
+}
+
 pub const K_ESCAPE: u32 = 0xff1b;
 pub const K_TAB: u32 = 0xff09;
 pub const K_ISO_LEFT_TAB: u32 = 0xfe20;
@@ -386,7 +401,6 @@ pub const K_RETURN: u32 = 0xff0d;
 pub const K_KP_ENTER: u32 = 0xff8d;
 pub const K_BACKSPACE: u32 = 0xff08;
 pub const K_DELETE: u32 = 0xffff;
-pub const K_INSERT: u32 = 0xff63;
 pub const K_HOME: u32 = 0xff50;
 pub const K_LEFT: u32 = 0xff51;
 pub const K_UP: u32 = 0xff52;
@@ -395,8 +409,8 @@ pub const K_DOWN: u32 = 0xff54;
 pub const K_PAGE_UP: u32 = 0xff55;
 pub const K_PAGE_DOWN: u32 = 0xff56;
 pub const K_END: u32 = 0xff57;
+#[cfg(test)]
 pub const K_SPACE: u32 = 0x20;
-pub const K_F1: u32 = 0xffbe;
 
 fn letter(c: u8) -> u32 {
     u32::from(c)
@@ -419,6 +433,9 @@ pub struct State {
     pub undo: Option<Undo>,
     pub serial: u64,
     seen: String,
+    /// The keys, and the help overlay (`?`, `F1`) drawn from them.
+    pub keymap: nirukit::keys::Keymap<K>,
+    pub help: nirukit::keys::Help,
 }
 
 pub fn snapshot(catalog: &Catalog, cards: &[Card]) -> String {
@@ -502,6 +519,8 @@ impl State {
             undo: None,
             serial: 0,
             seen,
+            keymap: keymap::table(),
+            help: nirukit::keys::Help::default(),
         };
         state.selected = state
             .active_card()
@@ -931,7 +950,10 @@ impl State {
             Some(Ok(catalog)) => {
                 self.apply_catalog(catalog.clone(), palette, l);
             }
-            Some(Err(error)) if result.is_ok() => self.set_message(error.clone(), true),
+            Some(Err(error)) if result.is_ok() => self.set_message(
+                nirukit::look::could_not("read the theme catalogue", error),
+                true,
+            ),
             _ => {}
         }
         let error = result.err();
@@ -939,7 +961,7 @@ impl State {
             if let Some(Modal::Import(form)) = self.modal.as_mut() {
                 form.error = Some(error.clone());
             }
-            self.set_message(error, true);
+            self.set_message(nirukit::look::could_not(&busy.action.verb(), &error), true);
             return true;
         }
         match &busy.action {
@@ -1195,14 +1217,28 @@ impl State {
     }
 
     pub fn handle_key(&mut self, key: Key, l: &Layout, now: Instant) -> Command {
-        if key.ctrl && key.base == letter(b'q') || key.alt && key.base == letter(b'q') {
+        let ev = key.ev();
+        // The help overlay holds every key while it is open.
+        if self.help.key(&ev) {
+            return Command::Redraw;
+        }
+        let act = self.keymap.lookup(&ev);
+        let grid_focus = matches!(self.focus, None | Some(Hit::Card(_)));
+        // Letters type into the filter (the grid) and the import fields, so
+        // `?` and `/` do there; F1 and Ctrl+F always work.
+        let typing = match &self.modal {
+            None => grid_focus,
+            Some(Modal::Import(_)) => true,
+            Some(_) => false,
+        };
+        if act == Some(K::Help) && (ev.ch != Some('?') || !typing) {
+            self.help.show();
+            return Command::Redraw;
+        }
+        if act == Some(K::Quit) {
             return Command::Quit;
         }
         match self.modal.take() {
-            Some(Modal::Help) => {
-                // Any key closes the help.
-                return Command::Redraw;
-            }
             Some(Modal::ConfirmRemove { id, name }) => {
                 self.modal = Some(Modal::ConfirmRemove { id, name });
                 return match key.sym {
@@ -1216,7 +1252,7 @@ impl State {
             }
             Some(Modal::Import(form)) => {
                 self.modal = Some(Modal::Import(form));
-                return self.import_key(key, now);
+                return self.import_key(key, act, now);
             }
             Some(Modal::Browse(browse)) => {
                 self.modal = Some(Modal::Browse(browse));
@@ -1224,35 +1260,37 @@ impl State {
             }
             None => {}
         }
-        if key.alt && !key.ctrl {
-            return match key.base {
-                b if b == letter(b'a') => self.press(Button::Apply, now),
-                b if b == letter(b'i') => self.press(Button::Import, now),
-                b if b == letter(b'h') => self.press(Button::Hide, now),
-                b if b == letter(b'd') => self.press(Button::Remove, now),
-                b if b == letter(b'r') => self.press(Button::Reload, now),
-                b if b == letter(b's') => self.toggle_style(now),
-                b if b == letter(b'v') => {
-                    let chip = if self.chip == Chip::Hidden {
-                        Chip::All
-                    } else {
-                        Chip::Hidden
-                    };
-                    self.set_chip(chip, l);
-                    Command::Redraw
-                }
-                _ => Command::None,
-            };
+        match act {
+            Some(K::Apply) => return self.press(Button::Apply, now),
+            Some(K::Import) => return self.press(Button::Import, now),
+            Some(K::Hide) => return self.press(Button::Hide, now),
+            Some(K::Remove) => return self.press(Button::Remove, now),
+            Some(K::Reload) => return self.press(Button::Reload, now),
+            Some(K::Style) => return self.toggle_style(now),
+            Some(K::Hidden) => {
+                let chip = if self.chip == Chip::Hidden {
+                    Chip::All
+                } else {
+                    Chip::Hidden
+                };
+                self.set_chip(chip, l);
+                return Command::Redraw;
+            }
+            Some(K::Undo) => return self.undo(now),
+            // Ctrl+F (and `/` away from the grid): back to the grid, where
+            // typing filters.
+            Some(K::Find) if !grid_focus || ev.ch != Some('/') => {
+                self.focus = None;
+                return Command::Redraw;
+            }
+            _ => {}
         }
-        if key.ctrl {
-            return match key.base {
-                b if b == letter(b'z') => self.undo(now),
-                _ => Command::None,
-            };
+        if key.alt || key.ctrl {
+            // Alt and Ctrl with a key that is not bound never type.
+            return Command::None;
         }
-        let grid_focus = matches!(self.focus, None | Some(Hit::Card(_)));
-        match key.sym {
-            K_ESCAPE => {
+        match act {
+            Some(K::Close) => {
                 if self.filter.is_empty() {
                     Command::Quit
                 } else {
@@ -1260,47 +1298,31 @@ impl State {
                     Command::Redraw
                 }
             }
-            K_F1 => {
-                self.modal = Some(Modal::Help);
+            Some(K::NextFocus | K::PrevFocus) => {
+                self.next_focus(act == Some(K::PrevFocus), l);
                 Command::Redraw
             }
-            K_TAB | K_ISO_LEFT_TAB => {
-                self.next_focus(key.shift || key.sym == K_ISO_LEFT_TAB, l);
+            Some(K::Move) => {
+                let cols = l.cols as i64;
+                let by = match key.sym {
+                    K_LEFT => -1,
+                    K_RIGHT => 1,
+                    K_UP => -cols,
+                    _ => cols,
+                };
+                self.move_selection(l, by, true);
                 Command::Redraw
             }
-            K_LEFT => {
-                self.move_selection(l, -1, true);
+            Some(K::Page) => {
+                let page = l.page() as i64;
+                self.move_selection(l, if key.sym == K_PAGE_UP { -page } else { page }, false);
                 Command::Redraw
             }
-            K_RIGHT => {
-                self.move_selection(l, 1, true);
+            Some(K::Ends) => {
+                self.select_to_end(l, key.sym == K_END);
                 Command::Redraw
             }
-            K_UP => {
-                self.move_selection(l, -(l.cols as i64), true);
-                Command::Redraw
-            }
-            K_DOWN => {
-                self.move_selection(l, l.cols as i64, true);
-                Command::Redraw
-            }
-            K_PAGE_UP => {
-                self.move_selection(l, -(l.page() as i64), false);
-                Command::Redraw
-            }
-            K_PAGE_DOWN => {
-                self.move_selection(l, l.page() as i64, false);
-                Command::Redraw
-            }
-            K_HOME => {
-                self.select_to_end(l, false);
-                Command::Redraw
-            }
-            K_END => {
-                self.select_to_end(l, true);
-                Command::Redraw
-            }
-            K_RETURN | K_KP_ENTER => match self.focus {
+            Some(K::Enter) => match self.focus {
                 Some(hit @ (Hit::Button(_) | Hit::Chip(_) | Hit::Style)) => {
                     self.activate(hit, l, now)
                 }
@@ -1308,18 +1330,18 @@ impl State {
                 // selected theme, as the footer says.
                 _ => self.press(Button::Apply, now),
             },
-            K_SPACE if self.filter.is_empty() || !grid_focus => match self.focus {
+            Some(K::Space) if self.filter.is_empty() || !grid_focus => match self.focus {
                 Some(hit) => self.activate(hit, l, now),
                 None => Command::None,
             },
-            K_BACKSPACE if grid_focus => {
+            Some(K::Backspace) if grid_focus => {
                 let mut filter = self.filter.clone();
                 if filter.pop().is_some() {
                     self.set_filter(filter, l);
                 }
                 Command::Redraw
             }
-            sym if grid_focus => match crate::keyboard::text_char(sym) {
+            _ if grid_focus => match ev.ch {
                 Some(c) => {
                     let mut filter = self.filter.clone();
                     if filter.chars().count() < 64 {
@@ -1334,7 +1356,7 @@ impl State {
         }
     }
 
-    fn import_key(&mut self, key: Key, now: Instant) -> Command {
+    fn import_key(&mut self, key: Key, act: Option<K>, now: Instant) -> Command {
         let busy = self.busy.is_some();
         let Some(Modal::Import(form)) = self.modal.as_mut() else {
             return Command::None;
@@ -1347,15 +1369,14 @@ impl State {
             return Command::None;
         }
         let field = form.focus;
-        let paste = key.ctrl && key.base == letter(b'v') || key.shift && key.sym == K_INSERT;
-        if paste {
+        if act == Some(K::Paste) {
             return Command::Paste;
         }
-        if key.ctrl && key.base == letter(b'r') {
+        if act == Some(K::Replace) {
             form.replace = !form.replace;
             return Command::Redraw;
         }
-        if key.ctrl && key.base == letter(b'b') {
+        if act == Some(K::Browse) {
             let field = if form.focus == ID_FIELD {
                 THEME_FIELD
             } else {

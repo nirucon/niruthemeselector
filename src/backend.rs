@@ -374,6 +374,21 @@ pub enum Action {
 }
 
 impl Action {
+    /// What the action does, for "Could not ...: reason".
+    pub fn verb(&self) -> String {
+        match self {
+            Action::Apply { name, .. } => format!("apply {name}"),
+            Action::Restore { name, .. } => format!("restore {name}"),
+            Action::Import { .. } => "import the theme".into(),
+            Action::Remove { name, .. } => format!("remove {name}"),
+            Action::Hide {
+                name, hide: true, ..
+            } => format!("hide {name}"),
+            Action::Hide { name, .. } => format!("show {name}"),
+            Action::WallpaperStyle => "switch the wallpaper style".into(),
+        }
+    }
+
     /// The busy text the window shows while this runs.
     pub fn busy_text(&self) -> String {
         match self {

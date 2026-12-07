@@ -81,7 +81,9 @@ niruthemeselector --help
 
 | Key | Action |
 |---|---|
-| Typing | Filter the grid by name or id |
+| Typing | Filter the grid by name or id (`?` and `/` type too while the grid has the focus) |
+| `F1` (and `?` away from the grid) | Show the keys |
+| `Ctrl+F` (and `/` away from the grid) | Back to the grid and its filter |
 | `Esc` | Clear the filter; with no filter, close the window |
 | `Tab` / `Shift+Tab` | Move between cards, actions, filter chips and the wallpaper style |
 | Arrows, `PageUp` / `PageDown`, `Home` / `End` | Choose a theme (only the preview changes) |
@@ -93,8 +95,12 @@ niruthemeselector --help
 | `Alt+V` | Show the hidden themes (the Hidden chip) |
 | `Alt+R` | Reload the catalogue |
 | `Alt+S` | Switch the wallpaper style between Art and Signature |
-| `Ctrl+Q` / `Alt+Q` | Close |
-| `F1` | Help |
+| `Ctrl+Q` / `Ctrl+W` / `Alt+Q` | Close |
+
+The help overlay is drawn from the same key table the window dispatches
+from, so it always matches the keys. With `NIRU_UI_SCALE` or `ui_scale` in
+`~/.config/niruwm/appearance.toml` (else `Xft.dpi`) the window follows the
+suite's HiDPI scale.
 
 Single letters type into the filter, so the 0.1 shortcuts (`A`, `I`, `H`, `D`,
 `V`, `R`, `Q`) moved to `Alt`+letter. Shortcuts match the key's base symbol, so
