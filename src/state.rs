@@ -1530,6 +1530,39 @@ pub mod tests {
     }
 
     #[test]
+    fn question_mark_and_slash_type_in_the_filter_and_f1_shows_the_keys() {
+        let mut s = state(10);
+        let l = layout(1120, 760);
+        let now = Instant::now();
+        // The grid has the focus: ? and / type into the filter.
+        s.handle_key(key(u32::from(b'?')), &l, now);
+        s.handle_key(key(u32::from(b'/')), &l, now);
+        assert_eq!(s.filter, "?/");
+        assert!(!s.help.open);
+        // F1 always shows the keys; Esc closes them, the filter stays.
+        s.handle_key(key(0xffbe), &l, now);
+        assert!(s.help.open);
+        s.handle_key(key(K_ESCAPE), &l, now);
+        assert!(!s.help.open);
+        assert_eq!(s.filter, "?/");
+        // Away from the grid ? shows the keys and / goes back to the grid.
+        s.focus = Some(Hit::Button(Button::Import));
+        s.handle_key(key(u32::from(b'?')), &l, now);
+        assert!(s.help.open);
+        s.handle_key(key(u32::from(b'?')), &l, now);
+        assert!(!s.help.open);
+        s.handle_key(key(u32::from(b'/')), &l, now);
+        assert_eq!(s.focus, None);
+        assert_eq!(s.filter, "?/");
+        // Ctrl+W quits like Ctrl+Q.
+        let ctrl_w = Key {
+            ctrl: true,
+            ..key(u32::from(b'w'))
+        };
+        assert_eq!(s.handle_key(ctrl_w, &l, now), Command::Quit);
+    }
+
+    #[test]
     fn the_wheel_scrolls_to_the_end_and_never_moves_the_selection() {
         let mut s = state(25);
         let l = layout(1120, 760);
