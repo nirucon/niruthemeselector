@@ -5,7 +5,6 @@ mod import;
 mod keyboard;
 mod layout;
 mod state;
-mod text;
 mod theme;
 mod thumbs;
 mod watch;
@@ -14,9 +13,11 @@ mod window;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
+    nirukit::app::init("niruthemeselector");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("open") => run_window(),
+        None | Some("open") => run_window(started),
         Some("status") => print_status(),
         Some("list") => print_list(),
         Some("--version") => {
@@ -85,7 +86,7 @@ fn print_list() -> ExitCode {
     }
 }
 
-fn run_window() -> ExitCode {
+fn run_window(started: std::time::Instant) -> ExitCode {
     let state = match state::State::load() {
         Ok(state) => state,
         Err(error) => {
@@ -93,14 +94,14 @@ fn run_window() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut app = match window::App::open() {
-        Ok(app) => app,
+    let mut ui = match window::Ui::new(state) {
+        Ok(ui) => ui,
         Err(error) => {
             eprintln!("niruthemeselector: cannot open a window: {error}");
             return ExitCode::FAILURE;
         }
     };
-    match window::run(&mut app, state) {
+    match window::run(&mut ui, started) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("niruthemeselector: {error}");

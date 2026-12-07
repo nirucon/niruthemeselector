@@ -1,14 +1,16 @@
 //! The NIRU Theme Selector window.
 //!
-//! A native immediate-mode X11 window. The catalogue, application and import
-//! rules live in niructl; this file presents them, keeps a local preview
-//! selection, and runs the event loop.
+//! A native immediate-mode X11 window on NIRUKIT. The catalogue, application
+//! and import rules live in niructl; this file presents them, keeps a local
+//! preview selection, and handles the input.
 //!
-//! Event model: the loop sleeps in `poll` on the X connection, an inotify
-//! watch on the files `niructl` changes, and a wake-up pipe the thumbnail
-//! workers and the action worker write to. It has a timeout only while
+//! Event model: NIRUKIT's shell sleeps in `poll` on the X connection, its
+//! waker (which the thumbnail workers and the action worker signal) and an
+//! inotify watch on the files `niructl` changes. It has a timeout only while
 //! something is pending (a debounced refresh, the Undo toast, a clipboard
 //! answer, a running action's backstop). An idle window starts no process.
+//! Every redraw paints the whole window, tile by tile, into the shared
+//! memory the shell sends.
 
 use crate::{
     backend::{self, Action, Catalog},
@@ -16,10 +18,15 @@ use crate::{
     keyboard::Keys,
     layout::{self, contains, layout, Button, Layout, Mode, BUTTONS, CHIPS, PAD},
     state::{Browse, Card, Command, Hit, ImportForm, Key, Modal, State, DOUBLE_CLICK_MS},
-    text,
     theme::{self, Palette},
     thumbs,
     watch::{self, Debounce, Wake, Watcher},
+};
+use nirukit::{
+    canvas::{Canvas, Rect},
+    shell::{self, Frame, KeyEv, Mouse, Redraw},
+    text::{Size, Text},
+    x::{Kind, X},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -32,11 +39,8 @@ use std::{
     time::{Duration, Instant},
 };
 use x11rb::{
-    connection::Connection,
     protocol::{xproto::*, Event},
-    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
-    COPY_DEPTH_FROM_PARENT,
 };
 
 pub const APP_ID: &str = "niruthemeselector";
@@ -48,41 +52,33 @@ const PASTE_DEADLINE: Duration = Duration::from_secs(1);
 const SCALED_CACHE: usize = 96;
 const BROWSE_ROW: i16 = 22;
 
-type Scaled = HashMap<(PathBuf, u16, u16), (String, Vec<u8>)>;
+type Scaled = HashMap<(PathBuf, u16, u16), (String, Vec<u32>)>;
 type WorkerResult = (u64, Result<(), String>, Option<Result<Catalog, String>>);
 
+#[derive(Default)]
 struct Atoms {
-    protocols: Atom,
-    delete: Atom,
-    clipboard: Atom,
-    utf8: Atom,
     incr: Atom,
     paste: Atom,
 }
 
 pub struct App {
-    c: RustConnection,
     win: Window,
-    gc: Gcontext,
-    back: Pixmap,
     w: u16,
     h: u16,
-    root: Window,
-    depth: u8,
-    image_lsb: bool,
     palette: Palette,
-    font: text::Font,
+    text: RefCell<Text>,
+    /// NIRUWM's font size over the 15 points the layout was made for.
+    scale: f32,
     keys: Keys,
     atoms: Atoms,
-    wake: Arc<Wake>,
     watcher: Watcher,
     debounce: Debounce,
     pool: thumbs::Pool,
     cache: thumbs::Cache,
     jobs: Sender<(u64, Action)>,
     results: Receiver<WorkerResult>,
-    /// Scaled, X-ordered pixels per (wallpaper, size), so a hover repaint
-    /// does not resize every thumbnail again.
+    /// Scaled pixels per (wallpaper, size), so a hover repaint does not
+    /// resize every thumbnail again.
     scaled: RefCell<Scaled>,
     /// Where the Undo link was painted, for hit testing.
     undo_rect: Cell<Option<Rectangle>>,
@@ -95,144 +91,75 @@ pub struct App {
     pointer: Option<(i16, i16)>,
 }
 
-fn x<E: std::fmt::Display>(error: E) -> String {
+/// The window: the app and what it shows.
+pub struct Ui {
+    app: App,
+    state: State,
+    quit: bool,
+}
+
+fn err<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
-impl App {
-    pub fn open() -> Result<Self, String> {
-        let (c, screen) = x11rb::connect(None).map_err(x)?;
-        let root = c.setup().roots[screen].root;
-        let depth = c.get_geometry(root).map_err(x)?.reply().map_err(x)?.depth;
-        if ![24, 32].contains(&depth) {
-            return Err(format!(
-                "NIRU Theme Selector needs a 24 or 32-bit screen, this one is {depth}"
-            ));
+/// NIRUWM's font: `font_path` and `font_size` (points) of `config.toml`,
+/// overridden by `appearance.toml`, as NIRUWM reads them.
+fn shared_font() -> (Option<String>, f32) {
+    let root = theme::config_dir();
+    let mut path = None;
+    let mut size = 15.0f32;
+    for name in ["config.toml", "appearance.toml"] {
+        let Some(doc) = nirukit::theme::read_toml(&root.join(name)) else {
+            continue;
+        };
+        if let Some(value) = doc.get("font_path").and_then(|v| v.as_str()) {
+            path = Some(value.to_owned());
         }
-        let image_lsb = c.setup().image_byte_order == ImageOrder::LSB_FIRST;
-        let palette = theme::load();
-        let font = text::Font::load(palette);
-        let keys = Keys::load(&c)?;
-        let atom = |name: &str| -> Result<Atom, String> {
-            c.intern_atom(false, name.as_bytes())
-                .map_err(x)?
-                .reply()
-                .map(|reply| reply.atom)
-                .map_err(x)
-        };
-        // Interned once: the close handler compares, it never asks again.
-        let atoms = Atoms {
-            protocols: atom("WM_PROTOCOLS")?,
-            delete: atom("WM_DELETE_WINDOW")?,
-            clipboard: atom("CLIPBOARD")?,
-            utf8: atom("UTF8_STRING")?,
-            incr: atom("INCR")?,
-            paste: atom("NIRUTHEMESELECTOR_PASTE")?,
-        };
-        let win = c.generate_id().map_err(x)?;
-        let gc = c.generate_id().map_err(x)?;
-        let back = c.generate_id().map_err(x)?;
-        c.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            win,
-            root,
-            0,
-            0,
-            WIDTH,
-            HEIGHT,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new()
-                .background_pixel(palette.background)
-                .event_mask(
-                    EventMask::EXPOSURE
-                        | EventMask::KEY_PRESS
-                        | EventMask::BUTTON_PRESS
-                        | EventMask::BUTTON_RELEASE
-                        | EventMask::POINTER_MOTION
-                        | EventMask::LEAVE_WINDOW
-                        | EventMask::STRUCTURE_NOTIFY
-                        | EventMask::FOCUS_CHANGE,
-                ),
-        )
-        .map_err(x)?;
-        c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
-            .map_err(x)?;
-        c.create_pixmap(depth, back, root, WIDTH, HEIGHT)
-            .map_err(x)?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            APP_NAME.as_bytes(),
-        )
-        .map_err(x)?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            atom("_NET_WM_NAME")?,
-            atoms.utf8,
-            APP_NAME.as_bytes(),
-        )
-        .map_err(x)?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            format!("{APP_ID}\0{APP_ID}\0").as_bytes(),
-        )
-        .map_err(x)?;
-        // NIRUWM floats dialogs; tiled smaller anyway, the window paints a
-        // compact layout for the real size.
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atom("_NET_WM_WINDOW_TYPE")?,
-            AtomEnum::ATOM,
-            &[atom("_NET_WM_WINDOW_TYPE_DIALOG")?],
-        )
-        .map_err(x)?;
-        let hints = normal_hints(WIDTH, HEIGHT, layout::COMPACT_W, layout::COMPACT_H);
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NORMAL_HINTS,
-            AtomEnum::WM_SIZE_HINTS,
-            &hints,
-        )
-        .map_err(x)?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atoms.protocols,
-            AtomEnum::ATOM,
-            &[atoms.delete],
-        )
-        .map_err(x)?;
-        c.map_window(win).map_err(x)?;
-        c.sync().map_err(x)?;
-        let wake = Arc::new(Wake::new()?);
+        if let Some(value) = doc
+            .get("font_size")
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+        {
+            if value.is_finite() && (8.0..=36.0).contains(&value) {
+                size = value as f32;
+            }
+        }
+    }
+    let path = path.map(|p| match p.strip_prefix("~/") {
+        Some(rest) => nirukit::theme::home()
+            .join(rest)
+            .to_string_lossy()
+            .into_owned(),
+        None => p,
+    });
+    (path, size)
+}
+
+/// The suite's monospace font, or NIRUWM's own font when it loads.
+fn load_text() -> Result<(Text, f32), String> {
+    let (path, size) = shared_font();
+    let text = match path.and_then(|p| Text::new(Some(&p)).ok()) {
+        Some(text) => text,
+        None => Text::new(None)?,
+    };
+    Ok((text, size / 15.0))
+}
+
+impl Ui {
+    pub fn new(state: State) -> Result<Self, String> {
+        let (text, scale) = load_text()?;
+        let wake = Arc::new(Wake::new());
         let watcher = Watcher::new()?;
         let pool = thumbs::Pool::new(wake.clone());
-        let (jobs, results) = spawn_worker(wake.clone());
-        Ok(Self {
-            c,
-            win,
-            gc,
-            back,
+        let (jobs, results) = spawn_worker(wake);
+        let mut app = App {
+            win: 0,
             w: WIDTH,
             h: HEIGHT,
-            root,
-            depth,
-            image_lsb,
-            palette,
-            font,
-            keys,
-            atoms,
-            wake,
+            palette: state.palette,
+            text: RefCell::new(text),
+            scale,
+            keys: Keys::default(),
+            atoms: Atoms::default(),
             watcher,
             debounce: Debounce::default(),
             pool,
@@ -245,87 +172,258 @@ impl App {
             last_click: None,
             drag: None,
             pointer: None,
+        };
+        let mut state = state;
+        state.follow_selection(&layout(app.w, app.h));
+        app.watch(&state);
+        app.request_previews(&state);
+        Ok(Self {
+            app,
+            state,
+            quit: false,
         })
     }
+}
 
-    fn resize_backing(&mut self) -> Result<(), String> {
-        let pixmap = self.c.generate_id().map_err(x)?;
-        self.c
-            .create_pixmap(self.depth, pixmap, self.root, self.w, self.h)
-            .map_err(x)?;
-        let old = std::mem::replace(&mut self.back, pixmap);
-        self.c.free_pixmap(old).map_err(x)?;
+impl App {
+    /// What the shell does not set up: the paste property, the dialog type
+    /// NIRUWM floats, the preferred and smallest size, and the theme's
+    /// background behind the first frame.
+    fn opened(&mut self, x: &mut X) -> Result<(), String> {
+        let atom = |name: &str| -> Result<Atom, String> {
+            x.c.intern_atom(false, name.as_bytes())
+                .map_err(err)?
+                .reply()
+                .map(|reply| reply.atom)
+                .map_err(err)
+        };
+        self.atoms = Atoms {
+            incr: atom("INCR")?,
+            paste: atom("NIRUTHEMESELECTOR_PASTE")?,
+        };
+        self.win = x.win;
+        // NIRUWM floats dialogs; tiled smaller anyway, the window paints a
+        // compact layout for the real size.
+        x.c.change_property32(
+            PropMode::REPLACE,
+            x.win,
+            x.atoms.net_wm_window_type,
+            AtomEnum::ATOM,
+            &[atom("_NET_WM_WINDOW_TYPE_DIALOG")?],
+        )
+        .map_err(err)?;
+        let hints = normal_hints(WIDTH, HEIGHT, layout::COMPACT_W, layout::COMPACT_H);
+        x.c.change_property32(
+            PropMode::REPLACE,
+            x.win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        )
+        .map_err(err)?;
+        x.c.change_window_attributes(
+            x.win,
+            &ChangeWindowAttributesAux::new().background_pixel(self.palette.background),
+        )
+        .map_err(err)?;
         Ok(())
     }
 
-    // --- drawing primitives ------------------------------------------------
-
-    fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
-        if rect.width == 0 || rect.height == 0 {
-            return Ok(());
-        }
-        self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(colour))
-            .map_err(x)?;
-        // Errors come back as events; no round trip per rectangle.
-        self.c
-            .poly_fill_rectangle(self.back, self.gc, &[rect])
-            .map_err(x)?;
-        Ok(())
+    /// When the loop has to look again without an event: a debounced
+    /// refresh, the end of the Undo toast, the clipboard's deadline, the
+    /// backstop of a running action.
+    fn next_deadline(&self, state: &State) -> Option<Instant> {
+        [
+            self.debounce.due_at(),
+            state.undo.as_ref().map(|u| u.until),
+            self.paste_until,
+            state.busy.as_ref().map(|b| b.started + busy_limit()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    fn to_x(&self, pixels: &[u8]) -> Vec<u8> {
-        let mut data = Vec::with_capacity(pixels.len());
-        for chunk in pixels.chunks_exact(4) {
-            if self.image_lsb {
-                data.extend([chunk[2], chunk[1], chunk[0], 255]);
-            } else {
-                data.extend([chunk[0], chunk[1], chunk[2], 255]);
+    /// Thumbnails that arrived, finished actions, file changes and expired
+    /// deadlines. True when the window must be painted again.
+    fn housekeeping(&mut self, state: &mut State) -> bool {
+        let now = Instant::now();
+        let mut dirty = self.collect_previews(state);
+        while let Ok((serial, result, catalog)) = self.results.try_recv() {
+            let l = layout(self.w, self.h);
+            if state.finish(serial, result, catalog, theme::load(), &l, now) {
+                self.watch(state);
+                dirty = true;
             }
         }
-        data
-    }
-
-    fn put(&self, x0: i16, y0: i16, w: u16, h: u16, data: &[u8]) -> Result<(), String> {
-        self.c
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.back,
-                self.gc,
-                w,
-                h,
-                x0,
-                y0,
-                0,
-                self.depth,
-                data,
-            )
-            .map_err(x)?;
-        Ok(())
-    }
-
-    fn label_on(
-        &self,
-        x0: i16,
-        y0: i16,
-        text: &str,
-        colour: u32,
-        bg: u32,
-        size: f32,
-    ) -> Result<(), String> {
-        let (w, h, pixels) = self.font.size(size).render(text, colour, bg);
-        if w == 0 || h == 0 {
-            return Ok(());
+        if let Some(busy) = &state.busy {
+            if now >= busy.started + busy_limit() {
+                state.abandon();
+                dirty = true;
+            }
         }
-        self.put(x0, y0, w as u16, h as u16, &self.to_x(&pixels))
+        if self.watcher.drain() {
+            self.debounce.note(now);
+        }
+        if state.busy.is_none() && self.debounce.take(now) {
+            refresh_now(self, state);
+            dirty = true;
+        }
+        if state.expire(now) {
+            dirty = true;
+        }
+        if self.paste_until.is_some_and(|until| now >= until) {
+            self.paste_until = None;
+            state.set_message("The clipboard did not answer within 1 s.", true);
+            dirty = true;
+        }
+        dirty
+    }
+}
+
+fn busy_limit() -> Duration {
+    backend::SLOW_DEADLINE + backend::QUICK_DEADLINE + Duration::from_secs(2)
+}
+
+fn redraw(dirty: bool) -> Redraw {
+    if dirty {
+        Redraw::Full
+    } else {
+        Redraw::None
+    }
+}
+
+impl shell::App for Ui {
+    fn paint(&mut self, f: &mut Frame) {
+        let painter = Painter {
+            app: &self.app,
+            cv: RefCell::new(&mut *f.cv),
+        };
+        let _ = painter.paint(&self.state);
     }
 
-    fn label(&self, x0: i16, y0: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
-        self.label_on(x0, y0, text, colour, self.palette.background, size)
+    /// Every redraw is whole.
+    fn dirty(&mut self, _out: &mut Vec<Rect>) {}
+
+    fn resize(&mut self, w: i32, h: i32) {
+        // Paint for the real size: a tiling window manager may give less
+        // than the size hints ask for.
+        let w = w.clamp(1, i32::from(u16::MAX)) as u16;
+        let h = h.clamp(1, i32::from(u16::MAX)) as u16;
+        if (w, h) != (self.app.w, self.app.h) {
+            self.app.w = w;
+            self.app.h = h;
+            self.state.follow_selection(&layout(w, h));
+        }
+    }
+
+    fn prepare(&mut self, _text: &mut Text, _theme: &nirukit::theme::Theme) {
+        let (app, state) = (&mut self.app, &mut self.state);
+        if let Some(Modal::Browse(browse)) = state.modal.as_mut() {
+            browse.keep_visible(browse_rects(layout(app.w, app.h).modal()).rows);
+        }
+        if app.drag.is_none() {
+            let l = layout(app.w, app.h);
+            state.hover = app.pointer.and_then(|(px, py)| app.hit(state, &l, px, py));
+        }
+        app.palette = state.palette;
+        app.request_previews(state);
+    }
+
+    fn key(&mut self, _k: &KeyEv) -> Redraw {
+        Redraw::None
+    }
+
+    fn mouse(&mut self, _m: Mouse) -> Redraw {
+        Redraw::None
+    }
+
+    fn poll(&mut self) -> Redraw {
+        redraw(self.app.housekeeping(&mut self.state))
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        self.app.next_deadline(&self.state)
+    }
+
+    fn tick(&mut self) -> Redraw {
+        redraw(self.app.housekeeping(&mut self.state))
+    }
+
+    fn visible(&mut self, _v: bool) {}
+
+    fn title(&self) -> &str {
+        APP_NAME
+    }
+
+    fn wants_quit(&self) -> bool {
+        self.quit
+    }
+
+    fn keyboard(&mut self, min_keycode: u8, per: u8, keysyms: &[u32]) {
+        self.app.keys = Keys::from_table(min_keycode, usize::from(per), keysyms.to_vec());
+    }
+
+    fn opened(&mut self, x: &mut X) {
+        if let Err(error) = self.app.opened(x) {
+            eprintln!("niruthemeselector: {error}");
+        }
+    }
+
+    fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
+        if !matches!(
+            ev,
+            Event::KeyPress(_)
+                | Event::ButtonPress(_)
+                | Event::ButtonRelease(_)
+                | Event::MotionNotify(_)
+                | Event::LeaveNotify(_)
+                | Event::SelectionNotify(_)
+                | Event::FocusIn(_)
+        ) {
+            return None;
+        }
+        let dirty = match handle_event(&mut self.app, &mut self.state, x, ev) {
+            Ok((true, dirty)) => dirty,
+            Ok((false, _)) => {
+                self.quit = true;
+                false
+            }
+            Err(error) => {
+                eprintln!("niruthemeselector: {error}");
+                self.quit = true;
+                false
+            }
+        };
+        let more = self.app.housekeeping(&mut self.state);
+        Some(redraw(dirty || more))
+    }
+
+    fn wake_fd(&self) -> Option<i32> {
+        Some(self.app.watcher.fd())
+    }
+
+    fn fd_ready(&mut self) -> Redraw {
+        redraw(self.app.housekeeping(&mut self.state))
+    }
+}
+
+impl App {
+    /// The font at `size` points of the 15-point layout, scaled by
+    /// NIRUWM's font size.
+    fn size(&self, size: f32) -> Size {
+        self.text.borrow().size(size * self.scale)
+    }
+
+    /// The height of a label's box at `size`.
+    fn line_h(&self, size: f32) -> i16 {
+        let size = self.size(size);
+        (size.ascent + self.text.borrow().descent(size)).max(1) as i16
     }
 
     fn width(&self, text: &str, size: f32) -> i16 {
-        self.font.size(size).width(text).ceil() as i16
+        let size = self.size(size);
+        self.text.borrow_mut().width(text, size) as i16
     }
 
     /// `text` shortened with an ellipsis to fit `max` pixels.
@@ -367,6 +465,350 @@ impl App {
         lines.into_iter().map(|l| self.fit(&l, size, max)).collect()
     }
 
+    /// The family chips at the bottom of the panel: (card index, rect, label).
+    fn family_chips(&self, state: &State, l: &Layout) -> Vec<(usize, Rectangle, String)> {
+        if l.mode != Mode::Normal {
+            return Vec::new();
+        }
+        let family = state.family();
+        let mut out = Vec::new();
+        let left = l.panel.x + 12;
+        let right = l.panel.x + l.panel.width as i16 - 12;
+        let (mut cx, mut row) = (left, 0i16);
+        let shared = state
+            .selected_card()
+            .map(|c| c.entry.name.clone())
+            .unwrap_or_default();
+        for index in family {
+            let name = &state.cards[index].entry.name;
+            // Show what differs from the selected name, when they share words.
+            let common: usize = name
+                .split_whitespace()
+                .zip(shared.split_whitespace())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let rest: Vec<&str> = name
+                .split_whitespace()
+                .skip(common.min(name.split_whitespace().count().saturating_sub(1)))
+                .collect();
+            let text = self.fit(&rest.join(" "), 10.0, right - left - 12);
+            let w = self.width(&text, 10.0) + 12;
+            if cx + w > right {
+                row += 1;
+                cx = left;
+            }
+            if row >= 2 {
+                break;
+            }
+            out.push((
+                index,
+                Rectangle {
+                    x: cx,
+                    y: row * 22,
+                    width: w as u16,
+                    height: 18,
+                },
+                text,
+            ));
+            cx += w + 6;
+        }
+        let rows = out.iter().map(|(_, r, _)| r.y / 22 + 1).max().unwrap_or(0);
+        let top = l.panel.y + l.panel.height as i16 - 8 - rows * 22;
+        for (_, rect, _) in &mut out {
+            rect.y += top;
+        }
+        out
+    }
+
+    /// Why the hovered or focused button is disabled.
+    fn reason(&self, state: &State) -> Option<String> {
+        [state.hover, state.focus]
+            .into_iter()
+            .flatten()
+            .find_map(|hit| match hit {
+                Hit::Button(button) => state.disabled_reason(button),
+                _ => None,
+            })
+    }
+
+    fn focus_rect(&self, state: &State, l: &Layout, focus: Hit) -> Option<Rectangle> {
+        match focus {
+            Hit::Card(index) => {
+                let visible = state.visible();
+                let position = visible.iter().position(|i| *i == index)?;
+                let first = state.scroll * l.cols;
+                if position < first || position >= first + l.page() {
+                    return None;
+                }
+                Some(l.card(position - first))
+            }
+            Hit::Button(button) => Some(l.button(button)),
+            Hit::Chip(chip) => Some(l.chip(chip)),
+            Hit::Style => Some(l.style),
+            _ => None,
+        }
+    }
+
+    // --- dialogs -----------------------------------------------------------
+
+    fn hit(&self, state: &State, l: &Layout, px: i16, py: i16) -> Option<Hit> {
+        if l.mode == Mode::TooSmall {
+            return None;
+        }
+        if let Some(modal) = &state.modal {
+            let m = l.modal();
+            return match modal {
+                Modal::Import(_) => {
+                    let r = import_rects(m);
+                    for (i, rect) in r.fields.iter().enumerate() {
+                        if contains(*rect, px, py) {
+                            return Some(Hit::Field(i));
+                        }
+                    }
+                    for (i, rect) in r.browse.iter().enumerate() {
+                        if contains(*rect, px, py) {
+                            return Some(Hit::BrowseFor(i));
+                        }
+                    }
+                    [
+                        (r.replace, Hit::Replace),
+                        (r.submit, Hit::Submit),
+                        (r.cancel, Hit::Cancel),
+                    ]
+                    .into_iter()
+                    .find(|(rect, _)| contains(*rect, px, py))
+                    .map(|(_, hit)| hit)
+                }
+                Modal::Browse(browse) => {
+                    let r = browse_rects(m);
+                    if contains(r.list, px, py) {
+                        let row = ((py - r.list.y) / BROWSE_ROW) as usize;
+                        let index = browse.scroll + row;
+                        return (row < r.rows && index < browse.entries.len())
+                            .then_some(Hit::BrowseRow(index));
+                    }
+                    [
+                        (r.downloads, Hit::BrowseDownloads),
+                        (r.home, Hit::BrowseHome),
+                        (r.up, Hit::BrowseUp),
+                        (r.back, Hit::Cancel),
+                    ]
+                    .into_iter()
+                    .find(|(rect, _)| contains(*rect, px, py))
+                    .map(|(_, hit)| hit)
+                }
+                Modal::ConfirmRemove { .. } => {
+                    let (confirm, cancel) = confirm_rects(m);
+                    if contains(confirm, px, py) {
+                        Some(Hit::Confirm)
+                    } else if contains(cancel, px, py) {
+                        Some(Hit::Cancel)
+                    } else {
+                        None
+                    }
+                }
+                Modal::Help => Some(Hit::Cancel),
+            };
+        }
+        if let Some(rect) = self.undo_rect.get() {
+            if contains(rect, px, py) {
+                return Some(Hit::Undo);
+            }
+        }
+        if contains(l.style, px, py) {
+            return Some(Hit::Style);
+        }
+        if contains(l.track, px, py) && state.scroll_thumb(l).is_some() {
+            return Some(Hit::Scrollbar);
+        }
+        let visible = state.visible();
+        let first = state.scroll * l.cols;
+        for (screen, index) in visible.iter().skip(first).take(l.page()).enumerate() {
+            if contains(l.card(screen), px, py) {
+                return Some(Hit::Card(*index));
+            }
+        }
+        for (button, rect) in BUTTONS.iter().zip(l.buttons) {
+            if contains(rect, px, py) {
+                return Some(Hit::Button(*button));
+            }
+        }
+        for (chip, rect) in CHIPS.iter().zip(l.chips) {
+            if contains(rect, px, py) {
+                return Some(Hit::Chip(*chip));
+            }
+        }
+        self.family_chips(state, l)
+            .into_iter()
+            .find(|(_, rect, _)| contains(*rect, px, py))
+            .map(|(index, _, _)| Hit::Family(index))
+    }
+
+    // --- previews ----------------------------------------------------------
+
+    /// The wallpapers on screen now (one row of look-ahead) and the
+    /// selected one.
+    fn wanted(&self, state: &State, l: &Layout) -> Vec<(PathBuf, String)> {
+        let visible = state.visible();
+        let first = state.scroll * l.cols;
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        let mut push = |card: &Card| {
+            if let Some(path) = &card.wallpaper {
+                if !out.iter().any(|(p, _)| p == path) {
+                    out.push((path.clone(), card.stamp.clone()));
+                }
+            }
+        };
+        if let Some(card) = state.selected_card() {
+            push(card);
+        }
+        for index in visible.iter().skip(first).take(l.page() + l.cols) {
+            push(&state.cards[*index]);
+        }
+        out
+    }
+
+    fn request_previews(&mut self, state: &State) {
+        let l = layout(self.w, self.h);
+        let wanted = self.wanted(state, &l);
+        self.cache.touch(wanted.iter().map(|(p, _)| p));
+        for (path, stamp) in wanted {
+            if self.cache.wants(&path, &stamp) && self.pool.request(path.clone(), stamp) {
+                self.cache.requested(path);
+            }
+        }
+    }
+
+    fn collect_previews(&mut self, state: &State) -> bool {
+        let l = layout(self.w, self.h);
+        let protected: HashSet<PathBuf> =
+            self.wanted(state, &l).into_iter().map(|(p, _)| p).collect();
+        let mut changed = false;
+        while let Some(done) = self.pool.try_recv() {
+            self.cache.arrived(&done.path);
+            let current = state.cards.iter().any(|card| {
+                card.wallpaper.as_ref() == Some(&done.path) && card.stamp == done.stamp
+            });
+            if current {
+                self.cache
+                    .insert(done.path, done.stamp, done.preview, &protected);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn watch(&mut self, state: &State) {
+        self.watcher
+            .set(watch::watched_dirs(&state.catalog.theme_dir));
+    }
+
+    // --- clipboard ---------------------------------------------------------
+
+    fn request_paste(&mut self, x: &X) -> Result<(), String> {
+        x.c.delete_property(self.win, self.atoms.paste)
+            .map_err(err)?;
+        x.c.convert_selection(
+            self.win,
+            x.atoms.clipboard,
+            x.atoms.utf8,
+            self.atoms.paste,
+            x11rb::CURRENT_TIME,
+        )
+        .map_err(err)?;
+        self.paste_until = Some(Instant::now() + PASTE_DEADLINE);
+        Ok(())
+    }
+
+    fn take_paste(
+        &mut self,
+        x: &X,
+        event: &SelectionNotifyEvent,
+        state: &mut State,
+    ) -> Result<(), String> {
+        if self.paste_until.take().is_none() || event.requestor != self.win {
+            return Ok(());
+        }
+        if event.property == x11rb::NONE {
+            state.set_message("The clipboard holds no text to paste.", true);
+            return Ok(());
+        }
+        let reply =
+            x.c.get_property(true, self.win, self.atoms.paste, AtomEnum::ANY, 0, 1 << 16)
+                .map_err(err)?
+                .reply()
+                .map_err(err)?;
+        if reply.type_ == self.atoms.incr {
+            state.set_message("The clipboard text is too large to paste.", true);
+            return Ok(());
+        }
+        state.paste(&String::from_utf8_lossy(&reply.value));
+        Ok(())
+    }
+}
+
+/// Painting one tile of the window: the app, and the NIRUKIT canvas the
+/// shell lends for the tile (every operation is clipped to it).
+struct Painter<'a> {
+    app: &'a App,
+    cv: RefCell<&'a mut Canvas>,
+}
+
+impl std::ops::Deref for Painter<'_> {
+    type Target = App;
+    fn deref(&self) -> &App {
+        self.app
+    }
+}
+
+fn kit_rect(r: Rectangle) -> Rect {
+    Rect::new(
+        i32::from(r.x),
+        i32::from(r.y),
+        i32::from(r.width),
+        i32::from(r.height),
+    )
+}
+
+impl Painter<'_> {
+    fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
+        if rect.width == 0 || rect.height == 0 {
+            return Ok(());
+        }
+        self.cv.borrow_mut().fill(kit_rect(rect), colour);
+        Ok(())
+    }
+
+    /// A label on its own background box (the text's advance by the font's
+    /// ascent and descent), glyphs at their exact positions and clipped to
+    /// the box, as the window has always drawn them.
+    fn label_on(
+        &self,
+        x0: i16,
+        y0: i16,
+        text: &str,
+        colour: u32,
+        bg: u32,
+        size: f32,
+    ) -> Result<(), String> {
+        let size = self.size(size);
+        let mut t = self.text.borrow_mut();
+        let w = t.width(text, size).max(1);
+        let h = (size.ascent + t.descent(size)).max(1);
+        let area = Rect::new(i32::from(x0), i32::from(y0), w, h);
+        let mut cv = self.cv.borrow_mut();
+        cv.fill(area, bg);
+        let clip = cv.clip();
+        cv.set_clip(area.intersect(&clip));
+        t.draw_exact(&mut cv, area.x, area.y, text, size, colour);
+        cv.set_clip(clip);
+        Ok(())
+    }
+
+    fn label(&self, x0: i16, y0: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
+        self.label_on(x0, y0, text, colour, self.palette.background, size)
+    }
+
     fn image_fill(&self, rect: Rectangle, path: &Path, stamp: &str) -> Result<(), String> {
         let Some(image) = self.cache.get(path).and_then(|slot| slot.image.as_ref()) else {
             return Ok(());
@@ -378,7 +820,8 @@ impl App {
         let key = (path.to_path_buf(), rect.width, rect.height);
         if let Some((cached_stamp, data)) = self.scaled.borrow().get(&key) {
             if cached_stamp == stamp {
-                return self.put(rect.x, rect.y, rect.width, rect.height, data);
+                self.cv.borrow_mut().blit(kit_rect(rect), data);
+                return Ok(());
             }
         }
         let scale =
@@ -388,14 +831,14 @@ impl App {
         let scaled = image::imageops::resize(image, tw, th, image::imageops::FilterType::Triangle);
         let x0 = (tw - u32::from(rect.width)) / 2;
         let y0 = (th - u32::from(rect.height)) / 2;
-        let mut pixels = Vec::with_capacity(usize::from(rect.width) * usize::from(rect.height) * 4);
+        let mut data = Vec::with_capacity(usize::from(rect.width) * usize::from(rect.height));
         for yy in y0..y0 + u32::from(rect.height) {
             for xx in x0..x0 + u32::from(rect.width) {
-                pixels.extend_from_slice(&scaled.get_pixel(xx, yy).0);
+                let [r, g, b, _] = scaled.get_pixel(xx, yy).0;
+                data.push(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
             }
         }
-        let data = self.to_x(&pixels);
-        self.put(rect.x, rect.y, rect.width, rect.height, &data)?;
+        self.cv.borrow_mut().blit(kit_rect(rect), &data);
         let mut cache = self.scaled.borrow_mut();
         if cache.len() >= SCALED_CACHE {
             cache.clear();
@@ -467,19 +910,10 @@ impl App {
             self.outline(rect, 0, self.palette.border)?;
         }
         let shown = self.fit(text, 13.0, rect.width as i16 - 14);
-        let (_, text_h, _) = self.font.size(13.0).render(&shown, fg, bg);
-        let y0 = rect.y + (rect.height as i16 - text_h as i16).max(0) / 2;
+        let text_h = self.line_h(13.0);
+        let y0 = rect.y + (rect.height as i16 - text_h).max(0) / 2;
         self.label_on(rect.x + 8, y0, &shown, fg, bg, 13.0)
     }
-
-    pub fn flush(&self) -> Result<(), String> {
-        self.c
-            .copy_area(self.back, self.win, self.gc, 0, 0, 0, 0, self.w, self.h)
-            .map_err(x)?;
-        self.c.flush().map_err(x)
-    }
-
-    // --- painting ----------------------------------------------------------
 
     pub fn paint(&self, state: &State) -> Result<(), String> {
         let l = layout(self.w, self.h);
@@ -823,61 +1257,6 @@ impl App {
             },
             thumb,
         )
-    }
-
-    /// The family chips at the bottom of the panel: (card index, rect, label).
-    fn family_chips(&self, state: &State, l: &Layout) -> Vec<(usize, Rectangle, String)> {
-        if l.mode != Mode::Normal {
-            return Vec::new();
-        }
-        let family = state.family();
-        let mut out = Vec::new();
-        let left = l.panel.x + 12;
-        let right = l.panel.x + l.panel.width as i16 - 12;
-        let (mut cx, mut row) = (left, 0i16);
-        let shared = state
-            .selected_card()
-            .map(|c| c.entry.name.clone())
-            .unwrap_or_default();
-        for index in family {
-            let name = &state.cards[index].entry.name;
-            // Show what differs from the selected name, when they share words.
-            let common: usize = name
-                .split_whitespace()
-                .zip(shared.split_whitespace())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let rest: Vec<&str> = name
-                .split_whitespace()
-                .skip(common.min(name.split_whitespace().count().saturating_sub(1)))
-                .collect();
-            let text = self.fit(&rest.join(" "), 10.0, right - left - 12);
-            let w = self.width(&text, 10.0) + 12;
-            if cx + w > right {
-                row += 1;
-                cx = left;
-            }
-            if row >= 2 {
-                break;
-            }
-            out.push((
-                index,
-                Rectangle {
-                    x: cx,
-                    y: row * 22,
-                    width: w as u16,
-                    height: 18,
-                },
-                text,
-            ));
-            cx += w + 6;
-        }
-        let rows = out.iter().map(|(_, r, _)| r.y / 22 + 1).max().unwrap_or(0);
-        let top = l.panel.y + l.panel.height as i16 - 8 - rows * 22;
-        for (_, rect, _) in &mut out {
-            rect.y += top;
-        }
-        out
     }
 
     fn paint_panel(&self, state: &State, l: &Layout) -> Result<(), String> {
@@ -1285,17 +1664,6 @@ impl App {
         Ok(())
     }
 
-    /// Why the hovered or focused button is disabled.
-    fn reason(&self, state: &State) -> Option<String> {
-        [state.hover, state.focus]
-            .into_iter()
-            .flatten()
-            .find_map(|hit| match hit {
-                Hit::Button(button) => state.disabled_reason(button),
-                _ => None,
-            })
-    }
-
     fn paint_footer(&self, state: &State, l: &Layout) -> Result<(), String> {
         let compact_reason = if l.reason_y.is_none() {
             self.reason(state)
@@ -1377,26 +1745,6 @@ impl App {
         let x0 = r.x + r.width as i16 - 4 - self.width(&shown, 11.0);
         self.label_on(x0, l.hints_y, &shown, fg, bg, 11.0)
     }
-
-    fn focus_rect(&self, state: &State, l: &Layout, focus: Hit) -> Option<Rectangle> {
-        match focus {
-            Hit::Card(index) => {
-                let visible = state.visible();
-                let position = visible.iter().position(|i| *i == index)?;
-                let first = state.scroll * l.cols;
-                if position < first || position >= first + l.page() {
-                    return None;
-                }
-                Some(l.card(position - first))
-            }
-            Hit::Button(button) => Some(l.button(button)),
-            Hit::Chip(chip) => Some(l.chip(chip)),
-            Hit::Style => Some(l.style),
-            _ => None,
-        }
-    }
-
-    // --- dialogs -----------------------------------------------------------
 
     fn paint_modal(&self, state: &State, l: &Layout, modal: &Modal) -> Result<(), String> {
         let m = l.modal();
@@ -1849,203 +2197,6 @@ impl App {
     }
 
     // --- hit testing -------------------------------------------------------
-
-    fn hit(&self, state: &State, l: &Layout, px: i16, py: i16) -> Option<Hit> {
-        if l.mode == Mode::TooSmall {
-            return None;
-        }
-        if let Some(modal) = &state.modal {
-            let m = l.modal();
-            return match modal {
-                Modal::Import(_) => {
-                    let r = import_rects(m);
-                    for (i, rect) in r.fields.iter().enumerate() {
-                        if contains(*rect, px, py) {
-                            return Some(Hit::Field(i));
-                        }
-                    }
-                    for (i, rect) in r.browse.iter().enumerate() {
-                        if contains(*rect, px, py) {
-                            return Some(Hit::BrowseFor(i));
-                        }
-                    }
-                    [
-                        (r.replace, Hit::Replace),
-                        (r.submit, Hit::Submit),
-                        (r.cancel, Hit::Cancel),
-                    ]
-                    .into_iter()
-                    .find(|(rect, _)| contains(*rect, px, py))
-                    .map(|(_, hit)| hit)
-                }
-                Modal::Browse(browse) => {
-                    let r = browse_rects(m);
-                    if contains(r.list, px, py) {
-                        let row = ((py - r.list.y) / BROWSE_ROW) as usize;
-                        let index = browse.scroll + row;
-                        return (row < r.rows && index < browse.entries.len())
-                            .then_some(Hit::BrowseRow(index));
-                    }
-                    [
-                        (r.downloads, Hit::BrowseDownloads),
-                        (r.home, Hit::BrowseHome),
-                        (r.up, Hit::BrowseUp),
-                        (r.back, Hit::Cancel),
-                    ]
-                    .into_iter()
-                    .find(|(rect, _)| contains(*rect, px, py))
-                    .map(|(_, hit)| hit)
-                }
-                Modal::ConfirmRemove { .. } => {
-                    let (confirm, cancel) = confirm_rects(m);
-                    if contains(confirm, px, py) {
-                        Some(Hit::Confirm)
-                    } else if contains(cancel, px, py) {
-                        Some(Hit::Cancel)
-                    } else {
-                        None
-                    }
-                }
-                Modal::Help => Some(Hit::Cancel),
-            };
-        }
-        if let Some(rect) = self.undo_rect.get() {
-            if contains(rect, px, py) {
-                return Some(Hit::Undo);
-            }
-        }
-        if contains(l.style, px, py) {
-            return Some(Hit::Style);
-        }
-        if contains(l.track, px, py) && state.scroll_thumb(l).is_some() {
-            return Some(Hit::Scrollbar);
-        }
-        let visible = state.visible();
-        let first = state.scroll * l.cols;
-        for (screen, index) in visible.iter().skip(first).take(l.page()).enumerate() {
-            if contains(l.card(screen), px, py) {
-                return Some(Hit::Card(*index));
-            }
-        }
-        for (button, rect) in BUTTONS.iter().zip(l.buttons) {
-            if contains(rect, px, py) {
-                return Some(Hit::Button(*button));
-            }
-        }
-        for (chip, rect) in CHIPS.iter().zip(l.chips) {
-            if contains(rect, px, py) {
-                return Some(Hit::Chip(*chip));
-            }
-        }
-        self.family_chips(state, l)
-            .into_iter()
-            .find(|(_, rect, _)| contains(*rect, px, py))
-            .map(|(index, _, _)| Hit::Family(index))
-    }
-
-    // --- previews ----------------------------------------------------------
-
-    /// The wallpapers on screen now (one row of look-ahead) and the
-    /// selected one.
-    fn wanted(&self, state: &State, l: &Layout) -> Vec<(PathBuf, String)> {
-        let visible = state.visible();
-        let first = state.scroll * l.cols;
-        let mut out: Vec<(PathBuf, String)> = Vec::new();
-        let mut push = |card: &Card| {
-            if let Some(path) = &card.wallpaper {
-                if !out.iter().any(|(p, _)| p == path) {
-                    out.push((path.clone(), card.stamp.clone()));
-                }
-            }
-        };
-        if let Some(card) = state.selected_card() {
-            push(card);
-        }
-        for index in visible.iter().skip(first).take(l.page() + l.cols) {
-            push(&state.cards[*index]);
-        }
-        out
-    }
-
-    fn request_previews(&mut self, state: &State) {
-        let l = layout(self.w, self.h);
-        let wanted = self.wanted(state, &l);
-        self.cache.touch(wanted.iter().map(|(p, _)| p));
-        for (path, stamp) in wanted {
-            if self.cache.wants(&path, &stamp) && self.pool.request(path.clone(), stamp) {
-                self.cache.requested(path);
-            }
-        }
-    }
-
-    fn collect_previews(&mut self, state: &State) -> bool {
-        let l = layout(self.w, self.h);
-        let protected: HashSet<PathBuf> =
-            self.wanted(state, &l).into_iter().map(|(p, _)| p).collect();
-        let mut changed = false;
-        while let Some(done) = self.pool.try_recv() {
-            self.cache.arrived(&done.path);
-            let current = state.cards.iter().any(|card| {
-                card.wallpaper.as_ref() == Some(&done.path) && card.stamp == done.stamp
-            });
-            if current {
-                self.cache
-                    .insert(done.path, done.stamp, done.preview, &protected);
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    fn watch(&mut self, state: &State) {
-        self.watcher
-            .set(watch::watched_dirs(&state.catalog.theme_dir));
-    }
-
-    // --- clipboard ---------------------------------------------------------
-
-    fn request_paste(&mut self) -> Result<(), String> {
-        self.c
-            .delete_property(self.win, self.atoms.paste)
-            .map_err(x)?;
-        self.c
-            .convert_selection(
-                self.win,
-                self.atoms.clipboard,
-                self.atoms.utf8,
-                self.atoms.paste,
-                x11rb::CURRENT_TIME,
-            )
-            .map_err(x)?;
-        self.paste_until = Some(Instant::now() + PASTE_DEADLINE);
-        Ok(())
-    }
-
-    fn take_paste(
-        &mut self,
-        event: &SelectionNotifyEvent,
-        state: &mut State,
-    ) -> Result<(), String> {
-        if self.paste_until.take().is_none() || event.requestor != self.win {
-            return Ok(());
-        }
-        if event.property == x11rb::NONE {
-            state.set_message("The clipboard holds no text to paste.", true);
-            return Ok(());
-        }
-        let reply = self
-            .c
-            .get_property(true, self.win, self.atoms.paste, AtomEnum::ANY, 0, 1 << 16)
-            .map_err(x)?
-            .reply()
-            .map_err(x)?;
-        if reply.type_ == self.atoms.incr {
-            state.set_message("The clipboard text is too large to paste.", true);
-            return Ok(());
-        }
-        state.paste(&String::from_utf8_lossy(&reply.value));
-        Ok(())
-    }
 }
 
 /// The action worker: one thread, one action at a time, each bounded by its
@@ -2211,7 +2362,7 @@ fn refresh_now(app: &mut App, state: &mut State) {
     app.watch(state);
 }
 
-fn run_command(app: &mut App, state: &mut State, command: Command) -> Result<bool, String> {
+fn run_command(app: &mut App, state: &mut State, x: &X, command: Command) -> Result<bool, String> {
     match command {
         Command::None | Command::Redraw => {}
         Command::Quit => return Ok(false),
@@ -2221,7 +2372,7 @@ fn run_command(app: &mut App, state: &mut State, command: Command) -> Result<boo
                 state.abandon();
             }
         }
-        Command::Paste => app.request_paste()?,
+        Command::Paste => app.request_paste(x)?,
         Command::Reload => {
             refresh_now(app, state);
             if !state.message_is_error {
@@ -2233,29 +2384,19 @@ fn run_command(app: &mut App, state: &mut State, command: Command) -> Result<boo
 }
 
 /// Handle one X event. Returns false when the window should close.
-fn handle_event(app: &mut App, state: &mut State, event: Event) -> Result<(bool, bool), String> {
+///
+/// NIRUKIT's shell handles the window's own events (exposure, a new size,
+/// the keyboard map, closing); the app takes keys, the pointer, the paste
+/// and focus itself, with their X timestamps and raw modifier state.
+fn handle_event(
+    app: &mut App,
+    state: &mut State,
+    x: &X,
+    event: &Event,
+) -> Result<(bool, bool), String> {
     let mut dirty = true;
     let now = Instant::now();
-    match event {
-        Event::Expose(e) => dirty = e.count == 0,
-        Event::NoExposure(_) => dirty = false,
-        Event::ConfigureNotify(e) => {
-            if e.width != app.w || e.height != app.h {
-                // Paint for the real size: a tiling window manager may give
-                // less than the size hints ask for.
-                app.w = e.width.max(1);
-                app.h = e.height.max(1);
-                app.resize_backing()?;
-                let l = layout(app.w, app.h);
-                state.follow_selection(&l);
-            } else {
-                dirty = false;
-            }
-        }
-        Event::MappingNotify(e) if e.request != Mapping::POINTER => {
-            app.keys = Keys::load(&app.c)?;
-            dirty = false;
-        }
+    match *event {
         Event::FocusIn(_) => {
             app.debounce.note(now);
             dirty = false;
@@ -2273,7 +2414,7 @@ fn handle_event(app: &mut App, state: &mut State, event: Event) -> Result<(bool,
             if command == Command::None {
                 dirty = false;
             }
-            if !run_command(app, state, command)? {
+            if !run_command(app, state, x, command)? {
                 return Ok((false, false));
             }
         }
@@ -2357,7 +2498,7 @@ fn handle_event(app: &mut App, state: &mut State, event: Event) -> Result<(bool,
                         }
                         Some(hit) => state.activate(hit, &l, now),
                     };
-                    if !run_command(app, state, command)? {
+                    if !run_command(app, state, x, command)? {
                         return Ok((false, false));
                     }
                     state.hover = app.hit(state, &l, e.event_x, e.event_y);
@@ -2365,134 +2506,28 @@ fn handle_event(app: &mut App, state: &mut State, event: Event) -> Result<(bool,
                 _ => dirty = false,
             }
         }
-        Event::SelectionNotify(e) => app.take_paste(&e, state)?,
-        Event::ClientMessage(e) => {
-            if e.type_ == app.atoms.protocols && e.data.as_data32()[0] == app.atoms.delete {
-                return Ok((false, false));
-            }
-            dirty = false;
-        }
+        Event::SelectionNotify(ref e) => app.take_paste(x, e, state)?,
         _ => dirty = false,
     }
     Ok((true, dirty))
 }
 
-/// The event loop. Returns when the window is closed.
-pub fn run(app: &mut App, mut state: State) -> Result<(), String> {
-    let state = &mut state;
-    state.follow_selection(&layout(app.w, app.h));
-    app.watch(state);
-    app.request_previews(state);
-    let mut dirty = true;
-    let mut queued: Option<Event> = None;
-    loop {
-        loop {
-            let event = match queued.take() {
-                Some(event) => event,
-                None => match app.c.poll_for_event().map_err(x)? {
-                    Some(event) => event,
-                    None => break,
-                },
-            };
-            let (keep, changed) = handle_event(app, state, event)?;
-            if !keep {
-                return Ok(());
-            }
-            dirty |= changed;
-        }
-        app.wake.drain();
-        let now = Instant::now();
-        if app.collect_previews(state) {
-            dirty = true;
-        }
-        while let Ok((serial, result, catalog)) = app.results.try_recv() {
-            let l = layout(app.w, app.h);
-            if state.finish(serial, result, catalog, theme::load(), &l, now) {
-                app.watch(state);
-                dirty = true;
-            }
-        }
-        if let Some(busy) = &state.busy {
-            let limit = backend::SLOW_DEADLINE + backend::QUICK_DEADLINE + Duration::from_secs(2);
-            if now >= busy.started + limit {
-                state.abandon();
-                dirty = true;
-            }
-        }
-        if app.watcher.drain() {
-            app.debounce.note(now);
-        }
-        if state.busy.is_none() && app.debounce.take(now) {
-            refresh_now(app, state);
-            dirty = true;
-        }
-        if state.expire(now) {
-            dirty = true;
-        }
-        if app.paste_until.is_some_and(|until| now >= until) {
-            app.paste_until = None;
-            state.set_message("The clipboard did not answer within 1 s.", true);
-            dirty = true;
-        }
-        if let Some(Modal::Browse(browse)) = state.modal.as_mut() {
-            browse.keep_visible(browse_rects(layout(app.w, app.h).modal()).rows);
-        }
-        if dirty {
-            if app.drag.is_none() {
-                let l = layout(app.w, app.h);
-                state.hover = app.pointer.and_then(|(px, py)| app.hit(state, &l, px, py));
-            }
-            app.palette = state.palette;
-            app.paint(state)?;
-            app.flush()?;
-            dirty = false;
-        }
-        app.request_previews(state);
-        app.c.flush().map_err(x)?;
-        // Painting can queue events without the socket being readable;
-        // handle those before sleeping.
-        if let Some(event) = app.c.poll_for_event().map_err(x)? {
-            queued = Some(event);
-            continue;
-        }
-        let now = Instant::now();
-        let deadlines = [
-            app.debounce.timeout(now),
-            state
-                .undo
-                .as_ref()
-                .map(|u| u.until.saturating_duration_since(now)),
-            app.paste_until.map(|u| u.saturating_duration_since(now)),
-            state.busy.as_ref().map(|b| {
-                (b.started
-                    + backend::SLOW_DEADLINE
-                    + backend::QUICK_DEADLINE
-                    + Duration::from_secs(2))
-                .saturating_duration_since(now)
-            }),
-        ];
-        wait_for_input(app, deadlines.into_iter().flatten().min());
-    }
-}
-
-/// Block until the X server, a watched file or a worker has something to
-/// say, or until `timeout` runs out. With nothing pending there is no
-/// timeout at all: an idle window sleeps until something happens.
-fn wait_for_input(app: &App, timeout: Option<Duration>) {
-    use std::os::unix::io::AsRawFd;
-    let mut fds =
-        [app.c.stream().as_raw_fd(), app.watcher.fd(), app.wake.fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    let ms = match timeout {
-        // Round up, so the loop never wakes a millisecond early and spins.
-        Some(t) => t.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32,
-        None => -1,
+/// The event loop (NIRUKIT's shell). Returns when the window is closed.
+pub fn run(ui: &mut Ui, started: Instant) -> Result<(), String> {
+    let opts = shell::Opts {
+        title: APP_NAME,
+        class: APP_ID,
+        size: (WIDTH, HEIGHT),
+        pos: (0, 0),
+        min: (i32::from(layout::COMPACT_W), i32::from(layout::COMPACT_H)),
+        kind: Kind::Normal,
+        // No window icon of its own (the desktop entry's icon is used).
+        icon: |_| Vec::new(),
+        watch: Vec::new(),
+        claim: None,
+        conn: None,
     };
-    // SAFETY: a live array of pollfd structures and its length.
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    shell::run(ui, opts, started).map_err(|error| error.to_string())
 }
 
 /// WM_NORMAL_HINTS (ICCCM 4.1.2.3): the preferred size (PSize) and the

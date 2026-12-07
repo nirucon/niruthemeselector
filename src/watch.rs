@@ -6,8 +6,8 @@
 //! config (`theme = …`), the user theme directory, the hidden list
 //! (`theme-preferences.toml`) and the theme wallpaper directory. A burst of
 //! changes is debounced into one refresh. Shared with NIRU Wallpaper 0.2.0.
-//! Worker threads wake the event loop through a pipe, so the loop can block
-//! in `poll` with no timeout when nothing is pending.
+//! Worker threads wake the event loop through NIRUKIT's waker, so the loop
+//! can block in `poll` with no timeout when nothing is pending.
 
 use std::{
     ffi::CString,
@@ -36,13 +36,15 @@ impl Debounce {
         self.last = Some(now);
     }
 
-    fn due_at(&self) -> Option<Instant> {
+    /// When the refresh is due, if a change is waiting.
+    pub fn due_at(&self) -> Option<Instant> {
         let first = self.first?;
         let last = self.last?;
         Some((last + DEBOUNCE).min(first + DEBOUNCE_MAX))
     }
 
     /// How long the event loop may sleep, or `None` for "until an event".
+    #[cfg(test)]
     pub fn timeout(&self, now: Instant) -> Option<Duration> {
         self.due_at().map(|at| at.saturating_duration_since(now))
     }
@@ -64,60 +66,17 @@ impl Debounce {
     }
 }
 
-/// A pipe a worker thread writes one byte to, to wake the event loop.
-pub struct Wake {
-    read: libc::c_int,
-    write: libc::c_int,
-}
+/// Wakes the event loop from a worker thread (NIRUKIT's waker).
+pub struct Wake(nirukit::shell::Waker);
 
 impl Wake {
-    pub fn new() -> Result<Self, String> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` has room for the two descriptors pipe2 returns.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        if rc != 0 {
-            return Err(format!(
-                "cannot create a wake-up pipe: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self {
-            read: fds[0],
-            write: fds[1],
-        })
+    pub fn new() -> Self {
+        Self(nirukit::shell::waker())
     }
 
-    pub fn fd(&self) -> libc::c_int {
-        self.read
-    }
-
-    /// Wake the event loop. A full pipe already means "wake up".
+    /// Wake the event loop.
     pub fn notify(&self) {
-        let byte = 1u8;
-        // SAFETY: one byte from a live buffer to a descriptor this owns.
-        let _ = unsafe { libc::write(self.write, (&byte as *const u8).cast(), 1) };
-    }
-
-    /// Empty the pipe after waking.
-    pub fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: reads into a live buffer of the given length.
-            let n = unsafe { libc::read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                return;
-            }
-        }
-    }
-}
-
-impl Drop for Wake {
-    fn drop(&mut self) {
-        // SAFETY: both descriptors are owned here and closed once.
-        unsafe {
-            libc::close(self.read);
-            libc::close(self.write);
-        }
+        self.0.wake();
     }
 }
 

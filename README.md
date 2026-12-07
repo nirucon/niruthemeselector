@@ -155,6 +155,7 @@ a late answer never overwrites a newer state.
 |---|---|
 | `~/.config/niruwm/` | Theme selection, `appearance.toml`, user themes in `themes/` (owned by `niructl`) |
 | `$XDG_CACHE_HOME/niruthemeselector/thumbs-v2` | Regenerable thumbnail cache |
+| `$XDG_CACHE_HOME/niruthemeselector/font-*.txt` | The font `fc-match` found, so later starts skip it (NIRUKIT) |
 
 ## Troubleshooting
 
@@ -185,7 +186,9 @@ cargo test --locked --test xvfb -- --ignored   # needs Xvfb, xdotool, xwd, setxk
 ```
 
 The minimum Rust version is 1.85 (Debian 13); CI builds and tests with it.
-Dependencies are `x11rb`, `ab_glyph`, `serde_json`, `toml` and `image`.
+Dependencies are [NIRUKIT](https://github.com/nirucon/nirukit) (the suite's
+X11 toolkit: window, theme, text and drawing), `x11rb`, `serde_json`, `toml`
+and `image`.
 
 ## Status, disclaimer and how it's made
 
