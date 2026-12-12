@@ -1,13 +1,13 @@
 [package]
 name = "niruthemeselector"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 description = "Graphical NIRUX theme selector with representative previews"
 
 [dependencies]
-nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.6.0" }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.11.0" }
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
 serde = { version = "1", features = ["derive"] }

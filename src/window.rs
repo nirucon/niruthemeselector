@@ -24,7 +24,7 @@ use crate::{
 };
 use nirukit::{
     canvas::{Canvas, Rect},
-    look,
+    icons as nf, look,
     shell::{self, Frame, KeyEv, Mouse, Redraw},
     text::{Size, Text},
     x::{Kind, X},
@@ -512,6 +512,19 @@ impl App {
     }
 
     /// `text` shortened with an ellipsis to fit `max` pixels.
+    /// The check and cross marks of a status as Nirufont icons when the
+    /// font can draw them (the old marks otherwise).
+    fn icons(&self, text: &str) -> String {
+        let mut t = self.text.borrow_mut();
+        text.chars()
+            .map(|c| match c {
+                '\u{2713}' => t.icon_or(nf::CHECK, c),
+                '\u{2717}' => t.icon_or(nf::CROSS, c),
+                c => c,
+            })
+            .collect()
+    }
+
     fn fit(&self, text: &str, size: f32, max: i16) -> String {
         if self.width(text, size) <= max {
             return text.to_string();
@@ -1944,6 +1957,7 @@ impl Painter<'_> {
         if text.is_empty() {
             return Ok(());
         }
+        let text = self.icons(&text);
         let text = self.fit(&text, 11.0, 360);
         let colour = if status.ok() {
             self.palette.foreground
